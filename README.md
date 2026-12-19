@@ -7,6 +7,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import requests
+from concurrent.futures import ThreadPoolExecutor
 
 TOKEN = os.environ["TELEGRAM_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
@@ -243,11 +244,28 @@ def atender_comandos(estado):
 
 
 # ---------- Barridos y rupturas (tu estrategia) ----------
-VIGILAR = [("Oro", "GC=F"), ("EURUSD", "EURUSD=X"), ("USDJPY", "JPY=X"),
-           ("USDCAD", "CAD=X"), ("Petróleo WTI", "CL=F")]
+PARES_FOREX = [
+    "EURUSD", "GBPUSD", "AUDUSD", "NZDUSD", "USDJPY", "USDCAD", "USDCHF",
+    "EURGBP", "EURJPY", "EURCHF", "EURAUD", "EURNZD", "EURCAD",
+    "GBPJPY", "GBPCHF", "GBPAUD", "GBPNZD", "GBPCAD",
+    "AUDJPY", "AUDCHF", "AUDNZD", "AUDCAD",
+    "NZDJPY", "NZDCHF", "NZDCAD", "CADJPY", "CADCHF", "CHFJPY",
+]
+
+
+def simbolo_yahoo(par):
+    # Yahoo escribe los pares con USD primero sin el "USD": USDJPY -> JPY=X
+    return (par[3:] if par.startswith("USD") else par) + "=X"
+
+
+VIGILAR = ([(p, simbolo_yahoo(p)) for p in PARES_FOREX] +
+           [("Oro", "GC=F"), ("Petróleo WTI", "CL=F"), ("BTC", "BTC-USD"), ("ETH", "ETH-USD"),
+            ("Nasdaq", "^IXIC"), ("SP500", "^GSPC"), ("Dow", "^DJI")])
 CIERRE_DIA_UTC = 22          # el día abre a las 22:00 UTC (17:00 Nueva York en invierno)
 MAX_NIV = {"H4": 2, "D1": 1, "M15": 2}
 PIV, TOL, LOOKBACK = 3, 0.25, 60
+MECHA_MIN = 0.5      # la mecha debe ser al menos esta parte de la vela para contar como rechazo
+TOL_RECHAZO = 0.05   # % de distancia al nivel para el rechazo sin barrido
 VENTANA_MIN = 20             # solo avisa de lo ocurrido en los últimos minutos
 
 
@@ -265,11 +283,45 @@ def serie_ohlc(simbolo):
     return velas
 
 
-def calcular_marcas(data):
+def historicos(estado, simbolo):
+    """Máximos y mínimos de velas mensuales de los últimos 10 años que nadie ha superado desde entonces."""
+    cache = estado.setdefault("hist", {})
+    h = cache.get(simbolo)
+    if h and time.time() - h["ts"] < 7 * 86400:
+        return h["niv"]
+    try:
+        bars = barras(simbolo, "1mo", "10y")
+    except Exception as e:
+        print("Sin historia de", simbolo, e)
+        return h["niv"] if h else []
+    actual = periodo_id(time.time(), "mes")
+    mayor = max([b[1] for b in bars if periodo_id(b[0], "mes") >= actual], default=float("-inf"))
+    menor = min([b[2] for b in bars if periodo_id(b[0], "mes") >= actual], default=float("inf"))
+    niv = []
+    for t, hi, lo in reversed([b for b in bars if periodo_id(b[0], "mes") < actual]):
+        if hi > mayor:
+            niv.append({"p": hi, "alto": True, "t": int(t)})
+        if lo < menor:
+            niv.append({"p": lo, "alto": False, "t": int(t)})
+        mayor, menor = max(mayor, hi), min(menor, lo)
+    cache[simbolo] = {"ts": time.time(), "niv": niv}
+    return niv
+
+
+def _bajar(par):
+    try:
+        return par[1], serie_ohlc(par[1])
+    except Exception as e:
+        return par[1], e
+
+
+def calcular_marcas(data, historicos=()):
     altos, bajos, reb_alt, reb_baj, m15, marcas = [], [], [], [], [], []
     marcos = {n: {"s": s, "id": None, "h": 0, "l": 0, "n": 0}
               for n, s in (("H4", 4 * 3600), ("D1", 86400), ("M15", 900))}
     dirn, tl = 0, None
+    for hs in historicos:
+        (altos if hs["alto"] else bajos).append({"p": hs["p"], "o": "10A", "t": hs["t"]})
 
     def avanzar(m, k):
         ident = (k["t"] - CIERRE_DIA_UTC * 3600) // m["s"]
@@ -314,13 +366,43 @@ def calcular_marcas(data):
 
     def barrer(es_alto, k):
         lista = altos if es_alto else bajos
-        origenes = []
+        origenes, notas, rechazo = [], [], False
+        rango = k["h"] - k["l"]
+        mecha = (k["h"] - max(k["o"], k["c"])) if es_alto else (min(k["o"], k["c"]) - k["l"])
         for v in list(lista):
             if (k["h"] > v["p"]) if es_alto else (k["l"] < v["p"]):
                 if v["o"] not in origenes:
                     origenes.append(v["o"])
+                if v["o"] == "10A":
+                    notas.append({"p": v["p"], "t": v["t"]})
+                vuelve = (k["c"] < v["p"]) if es_alto else (k["c"] > v["p"])
+                if vuelve and rango > 0 and mecha / rango >= MECHA_MIN:
+                    rechazo = True
                 lista.remove(v)
-        return " + ".join(origenes)
+        return " + ".join(origenes), notas, rechazo
+
+    def rechazos(es_alto, k, i):
+        """Toca un nivel sin superarlo y la vela deja una mecha larga."""
+        lista = altos if es_alto else bajos
+        rango = k["h"] - k["l"]
+        if rango <= 0:
+            return None
+        mecha = (k["h"] - max(k["o"], k["c"])) if es_alto else (min(k["o"], k["c"]) - k["l"])
+        if mecha / rango < MECHA_MIN:
+            return None
+        origenes, notas = [], []
+        for v in lista:
+            falta = (v["p"] - k["h"]) if es_alto else (k["l"] - v["p"])
+            if 0 <= falta <= v["p"] * TOL_RECHAZO / 100 and i - v.get("rec", -99) >= 12:
+                v["rec"] = i
+                if v["o"] not in origenes:
+                    origenes.append(v["o"])
+                if v["o"] == "10A":
+                    notas.append({"p": v["p"], "t": v["t"]})
+        if not origenes:
+            return None
+        return {"t": k["t"], "tipo": "rechazo", "lado": "alto" if es_alto else "bajo",
+                "origen": " + ".join(origenes), "p": k["h"] if es_alto else k["l"], "notas": notas}
 
     def trazar(lado, i):
         precio = (lambda j: data[j]["l"]) if lado == -1 else (lambda j: data[j]["h"])
@@ -359,11 +441,17 @@ def calcular_marcas(data):
         reb_alt[:] = [p for p in reb_alt if k["h"] <= p]
         reb_baj[:] = [p for p in reb_baj if k["l"] >= p]
 
-        oa, ob = barrer(True, k), barrer(False, k)
+        (oa, na, ra), (ob, nb, rb) = barrer(True, k), barrer(False, k)
         if oa:
-            marcas.append({"t": k["t"], "tipo": "barrido", "lado": "alto", "origen": oa, "p": k["h"]})
+            marcas.append({"t": k["t"], "tipo": "barrido", "lado": "alto", "origen": oa, "p": k["h"],
+                           "notas": na, "rechazo": ra})
         if ob:
-            marcas.append({"t": k["t"], "tipo": "barrido", "lado": "bajo", "origen": ob, "p": k["l"]})
+            marcas.append({"t": k["t"], "tipo": "barrido", "lado": "bajo", "origen": ob, "p": k["l"],
+                           "notas": nb, "rechazo": rb})
+        for es_alto in (True, False):
+            r = rechazos(es_alto, k, i)
+            if r:
+                marcas.append(r)
 
         nuevo = -1 if (oa and not ob) else 1 if (ob and not oa) else 0
         if nuevo != 0 and nuevo != dirn:
@@ -383,116 +471,35 @@ def calcular_marcas(data):
     return marcas
 
 
+MESES = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"]
+
+
+def linea_historica(m):
+    out = []
+    for n in m.get("notas", []):
+        d = datetime.fromtimestamp(n["t"], timezone.utc)
+        anios = (time.time() - n["t"]) / (365.25 * 86400)
+        que = "máximo" if m["lado"] == "alto" else "mínimo"
+        out.append(f"📜 Coincide con el {que} de {MESES[d.month - 1]} {d.year} "
+                   f"(hace {anios:.1f} años) en {n['p']:.5g}")
+    return "\n".join(out)
+
+
+def estrellas(m):
+    puntos = len(m["origen"].split(" + ")) + (1 if (m.get("rechazo") or m["tipo"] == "rechazo") else 0)
+    return "⭐" * min(puntos, 5)
+
+
 def texto_marca(nombre, m):
-    if m["tipo"] == "barrido":
-        if m["lado"] == "alto":
-            return (f"🎯 BARRIDO DE {m['origen']} · {nombre}\n"
-                    f"🔴 Barrió los máximos en {m['p']:.5g} → posible BAJA\n"
-                    "⏳ Espero la ruptura de la tendencia (cierre con cuerpo)\n"
-                    "⚡ Es mi lectura · respeta tu SL")
-        return (f"🎯 BARRIDO DE {m['origen']} · {nombre}\n"
-                f"🟢 Barrió los mínimos en {m['p']:.5g} → posible SUBE\n"
-                "⏳ Espero la ruptura de la tendencia (cierre con cuerpo)\n"
-                "⚡ Es mi lectura · respeta tu SL")
-    if m["dir"] == -1:
-        return (f"✅ RUPTURA a la baja · {nombre}\n🔴 Cerró por debajo de la tendencia en {m['p']:.5g} "
-                "→ confirma BAJA en M5\n⚡ Es mi lectura · respeta tu SL")
-    return (f"✅ RUPTURA al alza · {nombre}\n🟢 Cerró por encima de la tendencia en {m['p']:.5g} "
-            "→ confirma SUBE en M5\n⚡ Es mi lectura · respeta tu SL")
-
-
-def vigilar_mercado(estado):
-    vistos = estado.setdefault("marcas", [])
-    precios = {}
-    for nombre, simbolo in VIGILAR:
-        try:
-            datos = serie_ohlc(simbolo)
-            precios[simbolo] = datos[-1]["c"]
-            marcas = calcular_marcas(datos)
-        except Exception as e:
-            print("Sin datos de", nombre, e)
-            continue
-        for m in marcas:
-            clave = f"{simbolo}:{m['t']}:{m['tipo']}"
-            if clave in vistos or m["t"] < time.time() - VENTANA_MIN * 60:
-                continue
-            enviar(texto_marca(nombre, m))
-            vistos.append(clave)
-    estado["marcas"] = vistos[-300:]
-    return precios
-
-
-# ---------- Cerca del máximo/mínimo semanal y mensual ----------
-CERCA_PCT = 0.15     # "cerca" = a menos de este % del nivel
-ENFRIAR_H = 6        # horas antes de volver a avisar del mismo nivel
-
-
-def barras(simbolo, intervalo, rango):
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{simbolo}"
-    r = requests.get(url, params={"interval": intervalo, "range": rango}, headers=UA, timeout=15)
-    r.raise_for_status()
-    res = r.json()["chart"]["result"][0]
-    q = res["indicators"]["quote"][0]
-    return [(t, h, l) for t, h, l in zip(res["timestamp"], q["high"], q["low"])
-            if h is not None and l is not None]
-
-
-def periodo_id(ts, tipo):
-    d = datetime.fromtimestamp(ts + 12 * 3600, timezone.utc)
-    if tipo == "sem":
-        a, sem, _ = d.isocalendar()
-        return a * 100 + sem
-    return d.year * 12 + d.month
-
-
-def ultima_cerrada(lista, tipo):
-    """Última vela de un periodo anterior al actual (descarta la que está en formación)."""
-    actual = periodo_id(time.time(), tipo)
-    previas = [b for b in lista if periodo_id(b[0], tipo) < actual]
-    return {"h": previas[-1][1], "l": previas[-1][2]} if previas else None
-
-
-def mes_en_curso(simbolo):
-    """Máximo y mínimo de lo que va del mes (la vela mensual en formación)."""
-    actual = periodo_id(time.time(), "mes")
-    dias = [x for x in barras(simbolo, "1d", "2mo") if periodo_id(x[0], "mes") == actual]
-    return {"h": max(x[1] for x in dias), "l": min(x[2] for x in dias)} if dias else None
-
-
-def vigilar_niveles(estado, precios):
-    niveles = estado.setdefault("niveles", {})
-    cerca = estado.setdefault("cerca", {})
-    for nombre, simbolo in VIGILAR:
-        precio = precios.get(simbolo)
-        if precio is None:
-            continue
-        niv = niveles.setdefault(simbolo, {"ts": 0, "ts_mes": 0})
-        if time.time() - niv["ts"] > 6 * 3600:          # semana cerrada: casi no cambia
-            try:
-                niv["sem"] = ultima_cerrada(barras(simbolo, "1wk", "6mo"), "sem")
-                niv["mes_ant"] = ultima_cerrada(barras(simbolo, "1mo", "1y"), "mes")
-                niv["ts"] = time.time()
-            except Exception as e:
-                print("Sin niveles semanal/mensual cerrado de", nombre, e)
-        if time.time() - niv.get("ts_mes", 0) > 3600:    # mes en curso: cambia cada día
-            try:
-                niv["mes"] = mes_en_curso(simbolo)
-                niv["ts_mes"] = time.time()
-            except Exception as e:
-                print("Sin nivel mensual de", nombre, e)
-        revisar = []
-        if niv.get("sem"):
-            revisar.append(("sem", "SEMANAL", "de la última vela semanal cerrada", niv["sem"]))
-        if niv.get("mes_ant"):
-            revisar.append(("mesant", "MENSUAL ANTERIOR", "de la vela mensual cerrada", niv["mes_ant"]))
-        if niv.get("mes"):
-            # con el precio actual por si ya superó lo guardado
-            m = {"h": max(niv["mes"]["h"], precio), "l": min(niv["mes"]["l"], precio)}
-            revisar.append(("mes", "MENSUAL EN CURSO", "de la vela mensual en curso", m))
-        for per, etiqueta, detalle, vela in revisar:
-            for lado, valor, texto in (("h", vela["h"], "MÁXIMO"), ("l", vela["l"], "MÍNIMO")):
-                dist = abs(precio - valor) / precio * 100
-                # el mes en curso cambia de valor: se identifica por el mes, no por el precio
-                ident = periodo_id(time.time(), "mes") if per == "mes" else f"{valor:.6g}"
-                clave = f"{simbolo}:{per}:{lado}:{ident}"
-                if dist > CERCA_PCT or time.time() - cer
+    if m["tipo"] == "rechazo":
+        arriba = m["lado"] == "alto"
+        lineas = [f"🛡️ RECHAZO EN {m['origen']} · {nombre}",
+                  (f"🔴 Tocó el máximo en {m['p']:.5g} sin superarlo y dejó mecha larga → posible BAJA" if arriba else
+                   f"🟢 Tocó el mínimo en {m['p']:.5g} sin superarlo y dejó mecha larga → posible SUBE")]
+        if m.get("notas"):
+            lineas.append(linea_historica(m))
+        lineas += [f"Confluencia: {estrellas(m)}", "⚡ Es mi lectura · respeta tu SL"]
+        return "\n".join(lineas).replace("10A", "10 AÑOS")
+    base = _texto_marca(nombre, m).replace("10A", "10 AÑOS")
+    if m["tipo"] != "barrido":
+        ret
